@@ -5,19 +5,26 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/godbus/dbus/v5"
 )
 
-// Channel size for D-Bus message handling
-const dbusBufferSize = 1000
+const (
+	proxyServiceName = "dbus.proxy" // Well-known name representing the proxy itself (this app)
+	dbusBufferSize   = 1000         // Channel size for D-Bus message handling
+)
 
-// Services that need to be proxied between Docker (BUS A) and Host (BUS B)
-var proxiedServices = map[string]struct{}{
-	"com.microsoft.identity.broker1":       {},
-	"com.microsoft.identity.devicebroker1": {},
+// Services claimed on BUS B (Host) that forward calls to BUS A (Docker)
+var servicesOnBusB = map[string]struct{}{
+	"com.microsoft.identity.broker1": {},
+}
+
+// Services claimed on BUS A (Docker) that forward calls to BUS B (Host)
+var servicesOnBusA = map[string]struct{}{
+	"org.freedesktop.Notifications": {},
 }
 
 type pendingCall struct {
@@ -27,45 +34,43 @@ type pendingCall struct {
 }
 
 type DBusProxy struct {
-	busA    *dbus.Conn // Docker session bus
-	busB    *dbus.Conn // Host session bus
-	chanA   chan *dbus.Message
-	chanB   chan *dbus.Message
-	pending map[uint32]*pendingCall
+	busA           *dbus.Conn // Docker session bus
+	busB           *dbus.Conn // Host session bus
+	chanA          chan *dbus.Message
+	chanB          chan *dbus.Message
+	pendingAtoB    map[uint32]*pendingCall // Tracks calls from A to B
+	pendingBtoA    map[uint32]*pendingCall // Tracks calls from B to A
+	serviceOwnersA map[string]string       // Maps well-known names to unique owners on BUS A
+	serviceOwnersB map[string]string       // Maps well-known names to unique owners on BUS B
 }
 
-func NewDBusProxy(host, port string) (*DBusProxy, error) {
+func NewDBusProxy(host, port string) (DBusProxy, error) {
+	var err error
+	p := DBusProxy{
+		chanA:          make(chan *dbus.Message, dbusBufferSize),
+		chanB:          make(chan *dbus.Message, dbusBufferSize),
+		pendingAtoB:    make(map[uint32]*pendingCall, 20),
+		pendingBtoA:    make(map[uint32]*pendingCall, 20),
+		serviceOwnersA: make(map[string]string, len(servicesOnBusA)+1),
+		serviceOwnersB: make(map[string]string, len(servicesOnBusB)+1),
+	}
+
 	// Connect to BUS A (Docker) - session bus over TCP connection
 	addr := fmt.Sprintf("tcp:host=%s,port=%s", host, port)
-	busA, err := dbus.Dial(addr)
-	if err != nil {
-		return nil, fmt.Errorf("failed to connect to Docker bus=%s: %w", addr, err)
+	if p.busA, err = dbus.Connect(addr); err != nil {
+		return p, fmt.Errorf("failed to connect to Docker bus=%s: %w", addr, err)
 	}
-	if err := busA.Auth(nil); err != nil {
-		busA.Close()
-		return nil, fmt.Errorf("failed to auth to Docker bus=%s: %w", addr, err)
-	}
-	if err := busA.Hello(); err != nil {
-		busA.Close()
-		return nil, fmt.Errorf("failed to hello Docker bus=%s: %w", addr, err)
-	}
-	slog.Info("connected to Docker session D-Bus", "address", addr)
+	p.serviceOwnersA[proxyServiceName] = string(p.busA.Names()[0])
+	slog.Info("connected to Docker session D-Bus", "address", addr, "name", p.serviceOwnersA)
 
 	// Connect to BUS B (Host) - standard local session bus
-	busB, err := dbus.ConnectSessionBus()
-	if err != nil {
-		busA.Close()
-		return nil, fmt.Errorf("failed to connect to host session bus: %w", err)
+	if p.busB, err = dbus.ConnectSessionBus(); err != nil {
+		return p, fmt.Errorf("failed to connect to host session bus: %w", err)
 	}
-	slog.Info("connected to Host session D-Bus")
+	p.serviceOwnersB[proxyServiceName] = string(p.busB.Names()[0])
+	slog.Info("connected to Host session D-Bus", "name", p.serviceOwnersB)
 
-	return &DBusProxy{
-		busA:    busA,
-		busB:    busB,
-		chanA:   make(chan *dbus.Message, dbusBufferSize),
-		chanB:   make(chan *dbus.Message, dbusBufferSize),
-		pending: make(map[uint32]*pendingCall, 20),
-	}, nil
+	return p, nil
 }
 
 func (p *DBusProxy) Close() {
@@ -78,65 +83,19 @@ func (p *DBusProxy) Close() {
 	slog.Info("closed all D-Bus connections")
 }
 
-// Claim all proxied service names on BUS B so we receive their messages directly
-func (p *DBusProxy) ClaimServiceNames() error {
-	for service := range proxiedServices {
-		reply, err := p.busB.RequestName(service, dbus.NameFlagDoNotQueue)
-		if err != nil {
-			return fmt.Errorf("failed to request name=%s: %w", service, err)
-		}
-		if reply != dbus.RequestNameReplyPrimaryOwner {
-			return fmt.Errorf("failed to request name=%s: not primary owner: reply=%d", service, reply)
-		}
-		slog.Info("claimed service on BUS B", "name", service)
-	}
-	return nil
-}
-
-// Setup message reception on both buses
-func (p *DBusProxy) SetupMessageHandling() error {
-	// On BUS A, we need to eavesdrop to catch replies coming back from real services
-	for _, msgType := range []string{"method_call", "method_return", "error", "signal"} {
-		rule := fmt.Sprintf("eavesdrop='true',type='%s'", msgType)
-		call := p.busA.BusObject().Call("org.freedesktop.DBus.AddMatch", 0, rule)
-		if call.Err != nil {
-			return fmt.Errorf("failed to add eavesdrop rule match on BUS A: %w", call.Err)
-		}
-	}
-	p.busA.Eavesdrop(p.chanA)
-	slog.Info("message handling enabled on BUS A")
-
-	// On BUS B, we're the service owner, so we'll receive messages directly
-	// No need for eavesdropping - just register to receive our messages
-	p.busB.Eavesdrop(p.chanB)
-	slog.Info("message handling enabled on BUS B")
-
-	return nil
-}
-
-// Get reply serial from message headers
-func getReplySerial(msg *dbus.Message) (uint32, bool) {
-	if field, ok := msg.Headers[dbus.FieldReplySerial]; ok {
-		if serial, ok := field.Value().(uint32); ok {
-			return serial, true
-		}
-	}
-	return 0, false
-}
-
-// Forward message from BUS A (reply from real service) to BUS B (to original caller)
-func (p *DBusProxy) forwardAtoB(msg *dbus.Message) {
-	// We only care about replies/errors coming back from the real service
-	if msg.Type != dbus.TypeMethodReply && msg.Type != dbus.TypeError {
+// Forward reply between buses using the appropriate pending map
+func forwardReply(bus *dbus.Conn, msg *dbus.Message, pending map[uint32]*pendingCall, dir string) {
+	// Extract reply serial from message headers
+	frs, ok := msg.Headers[dbus.FieldReplySerial]
+	if !ok {
 		return
 	}
-	// Check if this is a reply to a message we forwarded
-	replySerial, ok := getReplySerial(msg)
+	replySerial, ok := frs.Value().(uint32)
 	if !ok {
 		return
 	}
 	// Find the original call info
-	call, ok := p.pending[replySerial]
+	call, ok := pending[replySerial]
 	if !ok {
 		return // Not a reply to something we forwarded
 	}
@@ -145,68 +104,83 @@ func (p *DBusProxy) forwardAtoB(msg *dbus.Message) {
 	msg.Headers[dbus.FieldReplySerial] = dbus.MakeVariant(call.serial)
 	msg.Headers[dbus.FieldDestination] = dbus.MakeVariant(call.sender)
 
-	// Extract fields for logging
 	sender := ""
 	if senderField, ok := msg.Headers[dbus.FieldSender]; ok {
-		sender = senderField.Value().(string)
+		sender, _ = senderField.Value().(string)
 	}
-	l := slog.With("sender", sender, "replySerial", call.serial, "type", msg.Type)
-	l.Info("forwarding reply A->B")
+	l := slog.With(msg.Type.String(), dir, "sender", sender, "dest", call.sender, "serial", call.serial)
+	l.Info("forwarding")
 
-	// Send message to BUS B using SendMessage for raw message forwarding
-	if err := p.busB.SendMessage(msg); err != nil {
-		l.Error("failed to forward A->B", "error", err)
+	// Send message to target bus using SendMessage for raw message forwarding
+	if err := bus.SendMessage(msg); err != nil {
+		l.Error("failed to forward", "error", err)
 	}
-	delete(p.pending, replySerial)
+	delete(pending, replySerial)
 }
 
-// Forward message from BUS B (from real Host) to BUS A (to proxied service)
-func (p *DBusProxy) forwardBtoA(msg *dbus.Message) {
-	// We only forward method calls from BUS B to BUS A
-	if msg.Type != dbus.TypeMethodCall {
-		return
-	}
-
-	// Check if destination is one of our proxied services
+// Forward call between buses, checking against the service map and tracking the call
+func forwardCall(bus *dbus.Conn, msg *dbus.Message, svc map[string]struct{}, svcOwners map[string]string, pending map[uint32]*pendingCall, dir string) {
+	// Check if destination is one of our claimed services
 	destField, ok := msg.Headers[dbus.FieldDestination]
 	if !ok {
 		return
 	}
-	dest := destField.Value().(string)
+	dest, _ := destField.Value().(string)
+	sender, _ := msg.Headers[dbus.FieldSender].Value().(string)
+	member, _ := msg.Headers[dbus.FieldMember].Value().(string)
 
-	if _, ok := proxiedServices[dest]; !ok {
-		return
-	}
-
-	// Store the original serial so we can map the reply back
-	serial := msg.Serial()
-
-	// Extract fields for logging and tracking
-	sender := ""
-	if senderField, ok := msg.Headers[dbus.FieldSender]; ok {
-		sender = senderField.Value().(string)
-	}
 	path := ""
 	if pathField, ok := msg.Headers[dbus.FieldPath]; ok {
 		path = string(pathField.Value().(dbus.ObjectPath))
 	}
-	member := ""
-	if memberField, ok := msg.Headers[dbus.FieldMember]; ok {
-		member = memberField.Value().(string)
-	}
-	l := slog.With("sender", sender, "dest", dest, "path", path, "member", member, "serial", serial)
-	l.Info("forwarding call B->A")
 
-	// Send message to BUS A using SendMessage for raw message forwarding
-	if err := p.busA.SendMessage(msg); err != nil {
-		l.Error("failed to forward B->A", "error", err)
+	// Check if destination matches a well-known service name
+	_, isWellKnown := svc[dest]
+
+	// If destination is a unique name in sourceOwners, infer the service from object path
+	if !isWellKnown {
+		for wellKnown, owner := range svcOwners {
+			if dest == owner {
+				// If it's the proxy itself, infer from path; otherwise use the well-known name
+				if wellKnown == proxyServiceName {
+					if len(path) > 1 && path[0] == '/' {
+						// Convert /org/freedesktop/Notifications -> org.freedesktop.Notifications
+						inferredService := strings.ReplaceAll(path[1:], "/", ".")
+						if _, ok := svc[inferredService]; ok {
+							msg.Headers[dbus.FieldDestination] = dbus.MakeVariant(inferredService)
+							isWellKnown = true
+						}
+					}
+				} else {
+					// Regular service - rewrite to well-known name
+					msg.Headers[dbus.FieldDestination] = dbus.MakeVariant(wellKnown)
+					isWellKnown = true
+				}
+				break
+			}
+		}
+	}
+	if !isWellKnown {
+		return // Not for us
+	}
+	serial := msg.Serial() // Store the original serial so we can map the reply back
+
+	l := slog.With("call", dir, "sender", sender, "dest", dest, "path", path, "member", member, "serial", serial)
+	l.Info("forwarding")
+
+	// Send message to target bus using SendMessage for raw message forwarding
+	if err := bus.SendMessage(msg); err != nil {
+		l.Error("failed to forward", "error", err)
 		return
 	}
-	// Store pending call indexed by the new serial on BUS A
-	p.pending[msg.Serial()] = &pendingCall{created: time.Now(), serial: serial, sender: sender}
+	// Store pending call indexed by the new serial on target bus
+	pending[msg.Serial()] = &pendingCall{created: time.Now(), serial: serial, sender: sender}
 }
 
 func (p *DBusProxy) Run() {
+	p.busA.Eavesdrop(p.chanA)
+	p.busB.Eavesdrop(p.chanB)
+
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM)
 
@@ -222,10 +196,16 @@ func (p *DBusProxy) Run() {
 
 		case <-cleanupTicker.C:
 			now := time.Now()
-			for serial, call := range p.pending {
+			for serial, call := range p.pendingBtoA {
 				if now.Sub(call.created) > 1*time.Minute {
-					delete(p.pending, serial)
-					slog.Info("dropped orphaned pending call", "serial", serial, "age", now.Sub(call.created))
+					delete(p.pendingBtoA, serial)
+					slog.Info("dropped orphaned call B->A", "serial", serial, "age", now.Sub(call.created))
+				}
+			}
+			for serial, call := range p.pendingAtoB {
+				if now.Sub(call.created) > 1*time.Minute {
+					delete(p.pendingAtoB, serial)
+					slog.Info("dropped orphaned call A->B", "serial", serial, "age", now.Sub(call.created))
 				}
 			}
 
@@ -237,7 +217,12 @@ func (p *DBusProxy) Run() {
 			if msg == nil {
 				continue
 			}
-			p.forwardAtoB(msg)
+			switch msg.Type {
+			case dbus.TypeMethodCall:
+				forwardCall(p.busB, msg, servicesOnBusA, p.serviceOwnersA, p.pendingAtoB, "A->B")
+			case dbus.TypeMethodReply, dbus.TypeError:
+				forwardReply(p.busB, msg, p.pendingBtoA, "A->B")
+			}
 
 		case msg, ok := <-p.chanB:
 			if !ok {
@@ -247,9 +232,37 @@ func (p *DBusProxy) Run() {
 			if msg == nil {
 				continue
 			}
-			p.forwardBtoA(msg)
+			switch msg.Type {
+			case dbus.TypeMethodCall:
+				forwardCall(p.busA, msg, servicesOnBusB, p.serviceOwnersB, p.pendingBtoA, "B->A")
+			case dbus.TypeMethodReply, dbus.TypeError:
+				forwardReply(p.busA, msg, p.pendingAtoB, "B->A")
+			}
 		}
 	}
+}
+
+// Helper to claim services on a specific bus and query their owners on the target bus
+func claimServices(claimBus *dbus.Conn, targetBus *dbus.Conn, services map[string]struct{}, svcOwners map[string]string, busName string) error {
+	for service := range services {
+		reply, err := claimBus.RequestName(service, dbus.NameFlagDoNotQueue)
+		if err != nil {
+			return fmt.Errorf("failed to request name=%s on bus=%s: %w", service, busName, err)
+		}
+		if reply != dbus.RequestNameReplyPrimaryOwner {
+			return fmt.Errorf("failed to request name=%s on bus=%s: reply=%s", service, busName, reply.String())
+		}
+		l := slog.With("bus", busName, "name", service)
+
+		// Query the actual owner on the target bus
+		var owner string
+		if err := targetBus.BusObject().Call("org.freedesktop.DBus.GetNameOwner", 0, service).Store(&owner); err == nil && owner != "" {
+			svcOwners[service] = owner
+			l = l.With("target_owner", owner)
+		}
+		l.Info("claimed service")
+	}
+	return nil
 }
 
 func main() {
@@ -258,14 +271,15 @@ func main() {
 	}
 	proxy, err := NewDBusProxy(os.Args[1], os.Args[2])
 	if err != nil {
+		proxy.Close()
 		panic(err)
 	}
 	defer proxy.Close()
 
-	if err := proxy.ClaimServiceNames(); err != nil {
+	if err := claimServices(proxy.busA, proxy.busB, servicesOnBusA, proxy.serviceOwnersA, "A"); err != nil {
 		panic(err)
 	}
-	if err := proxy.SetupMessageHandling(); err != nil {
+	if err := claimServices(proxy.busB, proxy.busA, servicesOnBusB, proxy.serviceOwnersB, "B"); err != nil {
 		panic(err)
 	}
 	proxy.Run()
