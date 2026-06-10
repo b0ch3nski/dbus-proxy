@@ -430,6 +430,7 @@ func (p *DBusProxy) Run() {
 		msg *dbus.Message
 	}
 	allBusMsg := make(chan busMessage, dbusBufferSize*len(p.buses))
+	done := make(chan struct{}, len(p.buses))
 
 	for _, bus := range p.buses {
 		bus.conn.Eavesdrop(bus.ch)
@@ -440,6 +441,8 @@ func (p *DBusProxy) Run() {
 					allBusMsg <- busMessage{bus: b, msg: msg}
 				}
 			}
+			slog.Error("bus disconnected, shutting down", "bus", b.name)
+			done <- struct{}{}
 		}(bus)
 	}
 
@@ -447,6 +450,9 @@ func (p *DBusProxy) Run() {
 		select {
 		case sig := <-sigChan:
 			slog.Info("received signal, shutting down", "signal", sig)
+			return
+
+		case <-done:
 			return
 
 		case <-cleanupTicker.C:
